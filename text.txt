@@ -1,0 +1,940 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import { initializeApp } from 'firebase/app';
+import { 
+    getAuth, 
+    signInAnonymously, 
+    signInWithCustomToken, 
+    onAuthStateChanged 
+} from 'firebase/auth';
+import { 
+    getFirestore, 
+    doc, 
+    addDoc, 
+    setDoc, 
+    deleteDoc, 
+    onSnapshot, 
+    collection, 
+    query, 
+    orderBy, 
+    serverTimestamp,
+    setLogLevel
+} from 'firebase/firestore';
+
+// تعيين مستوى سجل Firebase لتصحيح الأخطاء
+setLogLevel('debug');
+
+// --- إعدادات Firebase ---
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-care-companion-app';
+
+// مسارات المجموعات الرئيسية للبيانات الخاصة بالمستخدم
+const getCollectionPath = (userId, collectionName) => 
+  `/artifacts/${appId}/users/${userId}/${collectionName}`;
+
+// --- إدارة الصوت (Text-to-Speech Manager) ---
+// يتم تعريف المتغيرات خارج المكون لتجنب إعادة التهيئة
+let synthesisVoices = [];
+
+const loadVoices = () => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        synthesisVoices = window.speechSynthesis.getVoices();
+    }
+};
+
+// محاولة تحميل الأصوات فوراً
+loadVoices();
+
+// كروم يتطلب هذا الحدث لتحميل الأصوات بشكل غير متزامن
+if (typeof window !== 'undefined' && 'speechSynthesis' in window && window.speechSynthesis.onvoiceschanged !== undefined) {
+    window.speechSynthesis.onvoiceschanged = loadVoices;
+}
+
+const speak = (text) => {
+    if (!('speechSynthesis' in window)) {
+        console.warn("هذا المتصفح لا يدعم تحويل النص إلى كلام.");
+        return;
+    }
+
+    // تأكد من تحميل الأصوات مرة أخرى إذا كانت القائمة فارغة
+    if (synthesisVoices.length === 0) {
+        loadVoices();
+    }
+
+    window.speechSynthesis.cancel(); // إيقاف أي كلام سابق
+
+    const utterance = new SpeechSynthesisUtterance(text);
+    
+    // البحث عن صوت عربي
+    // 1. نبحث عن صوت يحتوي كود اللغة على 'ar'
+    const arabicVoice = synthesisVoices.find(voice => voice.lang.includes('ar'));
+    
+    if (arabicVoice) {
+        utterance.voice = arabicVoice;
+        utterance.lang = arabicVoice.lang;
+    } else {
+        // إذا لم نجد صوتاً عربياً محدداً، نطلب اللغة العربية ونأمل أن يجدها المتصفح
+        utterance.lang = 'ar-SA';
+    }
+
+    utterance.rate = 0.9; // سرعة القراءة
+    utterance.volume = 1.0; // مستوى الصوت
+
+    utterance.onerror = (e) => {
+        console.error('حدث خطأ أثناء القراءة:', e);
+    };
+
+    window.speechSynthesis.speak(utterance);
+};
+
+// --- مكونات واجهة المستخدم (UI) ---
+
+// زر قراءة النص
+const SpeakButton = ({ text, label = "قراءة النص" }) => (
+    <button 
+        onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation(); // منع تفعيل أحداث النقر الأخرى
+            speak(text);
+        }}
+        className="p-2 ml-2 bg-indigo-100 hover:bg-indigo-200 text-indigo-700 rounded-full transition-all shadow-sm flex-shrink-0 focus:ring-2 focus:ring-indigo-400"
+        title={label}
+        aria-label={label}
+    >
+        🔊
+    </button>
+);
+
+// زر عالي التباين لسهولة الوصول (مع نطق صوتي)
+const AccessibleButton = ({ children, onClick, className = '', disabled = false, icon = null, type = 'button', speakText = null }) => {
+    
+    const handleClick = (e) => {
+        let textToSpeak = speakText;
+        if (!textToSpeak && typeof children === 'string') {
+            textToSpeak = children;
+        }
+        
+        // نطق النص أولاً
+        if (textToSpeak && !disabled) {
+            speak(textToSpeak);
+        }
+        
+        if (onClick) {
+            onClick(e);
+        }
+    };
+
+    return (
+        <button
+            type={type}
+            onClick={handleClick}
+            disabled={disabled}
+            className={`
+                w-full py-3 px-4 text-lg font-semibold rounded-xl transition-all shadow-lg
+                focus:outline-none focus:ring-4 focus:ring-opacity-50
+                ${disabled
+                    ? 'bg-gray-400 text-gray-700 cursor-not-allowed'
+                    : 'bg-emerald-600 hover:bg-emerald-700 text-white focus:ring-emerald-500'
+                }
+                ${className} flex items-center justify-center space-x-2
+                
+                ${icon && 'flex-row-reverse space-x-reverse space-x-2'} 
+            `}
+        >
+            {icon && <span className="text-xl">{icon}</span>}
+            <span>{children}</span>
+        </button>
+    );
+};
+
+// حقل إدخال بسيط بخط كبير
+const AccessibleInput = (props) => (
+    <input
+        {...props}
+        className="w-full p-3 border-2 border-indigo-200 rounded-xl text-lg focus:border-indigo-500 focus:ring-indigo-500 transition-colors bg-white shadow-sm"
+    />
+);
+
+// منطقه نص بسيطة بخط كبير
+const AccessibleTextarea = (props) => (
+    <textarea
+        {...props}
+        rows="3"
+        className="w-full p-3 border-2 border-indigo-200 rounded-xl text-lg focus:border-indigo-500 focus:ring-indigo-500 transition-colors bg-white shadow-sm resize-none"
+    />
+);
+
+// غلاف بطاقة لعناصر القائمة
+const ItemCard = ({ children, className = '' }) => (
+    <div className={`bg-white p-4 rounded-xl shadow-md border-b-4 border-indigo-100 mb-3 ${className}`}>
+        {children}
+    </div>
+);
+
+// مكون التقييم (شريط تمرير 1-5) مع نطق القيمة
+const SymptomRating = ({ value, onChange, label, emoji }) => (
+    <div className="bg-white p-4 rounded-xl shadow-inner border border-gray-200">
+        <label className="text-lg font-semibold text-gray-800 flex justify-between items-center mb-2">
+            <div className="flex items-center">
+                 <span>{emoji} {label} ({value})</span>
+                 <SpeakButton text={`${label}، القيمة الحالية ${value} من 5`} />
+            </div>
+            <span className="text-sm font-normal text-gray-500">الشدة</span>
+        </label>
+        <input
+            type="range"
+            min="1"
+            max="5"
+            step="1"
+            value={value}
+            onChange={(e) => {
+                const val = parseInt(e.target.value, 10);
+                // لا ننطق هنا لتجنب التكرار السريع جداً أثناء السحب
+                // يمكن النطق في onMouseUp أو الاكتفاء بزر القراءة
+                onChange(val);
+            }}
+            // النطق عند الانتهاء من السحب (لأجهزة اللمس والماوس)
+            onMouseUp={() => speak(`${value}`)}
+            onTouchEnd={() => speak(`${value}`)}
+            className="w-full h-3 bg-indigo-200 rounded-lg appearance-none cursor-pointer range-lg transition-colors duration-150"
+            style={{
+                background: `linear-gradient(to right, #6366f1 0%, #6366f1 ${((value - 1) / 4) * 100}%, #e0e7ff ${((value - 1) / 4) * 100}%, #e0e7ff 100%)`
+            }}
+        />
+        <div className="flex justify-between text-sm text-gray-500 mt-1">
+            <span>1</span>
+            <span>2</span>
+            <span>3</span>
+            <span>4</span>
+            <span>5</span>
+        </div>
+    </div>
+);
+
+// --- المكونات المستقلة ---
+
+// 1. إدارة المهام (الأدوية والمواعيد)
+const TaskManager = ({ tasks, addTask, toggleTaskCompletion, deleteItem }) => {
+    const [title, setTitle] = useState('');
+    const [description, setDescription] = useState('');
+    const [date, setDate] = useState('');
+    const [type, setType] = useState('medication');
+
+    const handleSubmit = (e) => {
+        e.preventDefault();
+        if (!title) return;
+        speak(`تم إضافة ${type === 'medication' ? 'دواء' : 'موعد'} جديد بنجاح`);
+        addTask(title, type, description, date);
+        setTitle('');
+        setDescription('');
+        setDate('');
+    };
+
+    const pendingTasks = tasks.filter(t => !t.completed);
+    const completedTasks = tasks.filter(t => t.completed);
+
+    const taskTypeIcon = {
+        medication: '💊',
+        appointment: '📅',
+    };
+
+    const getTaskTextToSpeak = (task) => {
+        let text = `العنوان: ${task.title}. `;
+        if (task.description) text += `الوصف: ${task.description}. `;
+        if (task.date) text += `الموعد: ${new Date(task.date).toLocaleString('ar-SA')}.`;
+        return text;
+    };
+
+    return (
+        <div className="space-y-6">
+            <form onSubmit={handleSubmit} className="p-4 bg-indigo-50 rounded-xl shadow-inner space-y-3">
+                <h3 className="text-xl font-bold text-indigo-700 flex items-center">
+                    إضافة عنصر رعاية جديد
+                    <SpeakButton text="إضافة عنصر رعاية جديد. قم بملء البيانات في الأسفل" />
+                </h3>
+                
+                <div className="flex flex-col space-y-3 sm:flex-row sm:space-x-2 sm:space-y-0 sm:space-x-reverse">
+                    <select
+                        value={type}
+                        onChange={(e) => {
+                            setType(e.target.value);
+                            speak(e.target.value === 'medication' ? 'دواء' : 'موعد');
+                        }}
+                        className="p-3 border-2 border-indigo-200 rounded-xl text-lg focus:border-indigo-500 focus:ring-indigo-500 transition-colors bg-white shadow-sm flex-shrink-0"
+                    >
+                        <option value="medication">دواء</option>
+                        <option value="appointment">موعد</option>
+                    </select>
+                    <AccessibleInput
+                        type="text"
+                        value={title}
+                        onChange={(e) => setTitle(e.target.value)}
+                        placeholder={type === 'medication' ? 'مثال: حبة كيماوي (8 صباحاً)' : 'مثال: زيارة طبيب الأورام'}
+                        required
+                    />
+                </div>
+                
+                <AccessibleTextarea
+                    value={description}
+                    onChange={(e) => setDescription(e.target.value)}
+                    placeholder={type === 'medication' ? 'الجرعة، التوقيت، والتعليمات المحددة' : 'الموقع، اسم الطبيب، الغرض الرئيسي'}
+                />
+                
+                {type === 'appointment' && (
+                    <AccessibleInput
+                        type="datetime-local"
+                        value={date}
+                        onChange={(e) => setDate(e.target.value)}
+                    />
+                )}
+
+                <AccessibleButton type="submit" icon="➕" disabled={!title}>
+                    إضافة {type === 'medication' ? 'دواء' : 'موعد'}
+                </AccessibleButton>
+            </form>
+
+            <h3 className="text-2xl font-extrabold text-gray-800 border-b pb-2 mt-6">العناصر المعلقة ({pendingTasks.length})</h3>
+            <div className="mt-4">
+                {pendingTasks.length === 0 ? (
+                    <p className="text-gray-500 p-4 bg-white rounded-xl">جميع المهام مكتملة! عمل رائع.</p>
+                ) : (
+                    pendingTasks.map(task => (
+                        <ItemCard key={task.id} className="border-r-8 border-yellow-500">
+                            <div className="flex items-start justify-between">
+                                <div className="flex-1 min-w-0 pl-4">
+                                    <div className="flex items-center mb-1">
+                                        <div className="text-xs text-indigo-600 font-semibold uppercase ml-2">{task.type === 'medication' ? 'دواء' : 'موعد'}</div>
+                                        <SpeakButton text={getTaskTextToSpeak(task)} label="قراءة التفاصيل" />
+                                    </div>
+                                    <h4 className="text-xl font-bold text-gray-800 break-words">{taskTypeIcon[task.type]} {task.title}</h4>
+                                    {task.description && <p className="text-gray-600 text-base mt-1 break-words">{task.description}</p>}
+                                    {task.date && (
+                                        <p className="text-sm text-red-500 font-medium mt-1">
+                                            الموعد: {new Date(task.date).toLocaleString('ar-SA')}
+                                        </p>
+                                    )}
+                                </div>
+                                <div className="flex flex-col space-y-2 flex-shrink-0">
+                                    <button 
+                                        onClick={() => {
+                                            speak('تم تحديد المهمة كمكتملة');
+                                            toggleTaskCompletion(task.id, task.completed);
+                                        }}
+                                        className="text-2xl p-2 rounded-full bg-emerald-100 hover:bg-emerald-200 transition-colors shadow"
+                                        title="وضع علامة كمكتمل"
+                                    >
+                                        ✅
+                                    </button>
+                                    <button
+                                        onClick={() => {
+                                            speak('تم حذف العنصر');
+                                            deleteItem('todos', task.id);
+                                        }}
+                                        className="text-lg p-2 rounded-full text-red-600 hover:text-red-800 transition-colors"
+                                        title="حذف العنصر"
+                                    >
+                                        🗑️
+                                    </button>
+                                </div>
+                            </div>
+                        </ItemCard>
+                    ))
+                )}
+            </div>
+
+            {completedTasks.length > 0 && (
+                <>
+                    <h3 className="text-2xl font-extrabold text-gray-800 border-b pb-2 mt-8">العناصر المكتملة ({completedTasks.length})</h3>
+                    <div className="mt-4 opacity-70">
+                        {completedTasks.map(task => (
+                            <ItemCard key={task.id} className="border-r-8 border-green-500 line-through">
+                                <div className="flex items-start justify-between">
+                                    <div className="flex-1 min-w-0 pl-4">
+                                        <div className="flex items-center mb-1">
+                                            <div className="text-xs text-indigo-600 font-semibold uppercase ml-2">{task.type === 'medication' ? 'دواء' : 'موعد'}</div>
+                                            <SpeakButton text={getTaskTextToSpeak(task)} />
+                                        </div>
+                                        <h4 className="text-xl font-bold text-gray-800 break-words">{taskTypeIcon[task.type]} {task.title}</h4>
+                                    </div>
+                                    <div className="flex flex-col space-y-2 flex-shrink-0">
+                                        <button 
+                                            onClick={() => {
+                                                speak('إعادة المهمة للقائمة');
+                                                toggleTaskCompletion(task.id, task.completed);
+                                            }}
+                                            className="text-2xl p-2 rounded-full bg-red-100 hover:bg-red-200 transition-colors shadow"
+                                            title="وضع علامة كغير مكتمل"
+                                        >
+                                            ↩️
+                                        </button>
+                                        <button
+                                            onClick={() => {
+                                                speak('تم حذف العنصر');
+                                                deleteItem('todos', task.id);
+                                            }}
+                                            className="text-lg p-2 rounded-full text-red-600 hover:text-red-800 transition-colors"
+                                            title="حذف العنصر"
+                                        >
+                                            🗑️
+                                        </button>
+                                    </div>
+                                </div>
+                            </ItemCard>
+                        ))}
+                    </div>
+                </>
+            )}
+        </div>
+    );
+};
+
+// 2. سجل الأسئلة
+const QuestionsLog = ({ questions, addQuestion, toggleQuestionAnswered, deleteItem }) => {
+    const [newQuestionText, setNewQuestionText] = useState('');
+
+    const handleSubmit = (e) => {
+        e.preventDefault();
+        if (!newQuestionText.trim()) return;
+        speak('تم تسجيل السؤال بنجاح');
+        addQuestion(newQuestionText);
+        setNewQuestionText('');
+    };
+
+    const pendingQuestions = questions.filter(q => !q.answered);
+    const answeredQuestions = questions.filter(q => q.answered);
+
+    return (
+        <div className="space-y-6">
+            <form onSubmit={handleSubmit} className="p-4 bg-purple-50 rounded-xl shadow-inner space-y-3">
+                <h3 className="text-xl font-bold text-purple-700 flex items-center">
+                    إضافة سؤال للطبيب
+                    <SpeakButton text="إضافة سؤال للطبيب" />
+                </h3>
+                <AccessibleTextarea
+                    value={newQuestionText}
+                    onChange={(e) => setNewQuestionText(e.target.value)}
+                    placeholder="مثال: هل يجب أن أصوم قبل فحص الدم الأسبوع المقبل؟"
+                    required
+                />
+                <AccessibleButton type="submit" icon="❓" disabled={!newQuestionText.trim()} className="bg-purple-600 hover:bg-purple-700 focus:ring-purple-500">
+                    تسجيل السؤال
+                </AccessibleButton>
+            </form>
+
+            <h3 className="text-2xl font-extrabold text-gray-800 border-b pb-2 mt-6">الأسئلة التي لم يُجب عليها ({pendingQuestions.length})</h3>
+            <div className="mt-4">
+                {pendingQuestions.length === 0 ? (
+                    <p className="text-gray-500 p-4 bg-white rounded-xl">جميع الأسئلة تمت الإجابة عليها! تحضير جيد.</p>
+                ) : (
+                    pendingQuestions.map(q => (
+                        <ItemCard key={q.id} className="border-r-8 border-red-500">
+                            <div className="flex items-start justify-between">
+                                <div className="flex-1 min-w-0 pl-4">
+                                    <div className="flex items-center">
+                                        <p className="text-lg text-gray-800 font-medium break-words ml-2">
+                                            {q.text}
+                                        </p>
+                                        <SpeakButton text={q.text} />
+                                    </div>
+                                </div>
+                                <div className="flex flex-col space-y-2 flex-shrink-0">
+                                    <button 
+                                        onClick={() => {
+                                            speak('تم تحديد السؤال كمجاب');
+                                            toggleQuestionAnswered(q.id, q.answered);
+                                        }}
+                                        className="text-2xl p-2 rounded-full bg-emerald-100 hover:bg-emerald-200 transition-colors shadow"
+                                        title="وضع علامة كتمت الإجابة"
+                                    >
+                                        ✅
+                                    </button>
+                                    <button
+                                        onClick={() => {
+                                            speak('تم حذف السؤال');
+                                            deleteItem('questions', q.id);
+                                        }}
+                                        className="text-lg p-2 rounded-full text-red-600 hover:text-red-800 transition-colors"
+                                        title="حذف العنصر"
+                                    >
+                                        🗑️
+                                    </button>
+                                </div>
+                            </div>
+                            <p className="text-xs text-gray-400 mt-2">
+                                سُجّل: {q.createdAt ? new Date(q.createdAt.toDate()).toLocaleDateString('ar-SA') : 'جاري التحميل...'}
+                            </p>
+                        </ItemCard>
+                    ))
+                )}
+            </div>
+
+            {answeredQuestions.length > 0 && (
+                <>
+                    <h3 className="text-2xl font-extrabold text-gray-800 border-b pb-2 mt-8">الأسئلة التي تمت الإجابة عليها ({answeredQuestions.length})</h3>
+                    <div className="mt-4 opacity-70">
+                        {answeredQuestions.map(q => (
+                            <ItemCard key={q.id} className="border-r-8 border-green-500 line-through">
+                                <div className="flex items-start justify-between">
+                                    <div className="flex-1 min-w-0 pl-4">
+                                        <div className="flex items-center">
+                                            <p className="text-lg text-gray-800 font-medium break-words ml-2">
+                                                {q.text}
+                                            </p>
+                                            <SpeakButton text={q.text} />
+                                        </div>
+                                    </div>
+                                    <div className="flex flex-col space-y-2 flex-shrink-0">
+                                        <button 
+                                            onClick={() => {
+                                                speak('إعادة السؤال للقائمة');
+                                                toggleQuestionAnswered(q.id, q.answered);
+                                            }}
+                                            className="text-2xl p-2 rounded-full bg-red-100 hover:bg-red-200 transition-colors shadow"
+                                            title="وضع علامة كـ لم يتم الإجابة عليها"
+                                        >
+                                            ↩️
+                                        </button>
+                                        <button
+                                            onClick={() => {
+                                                speak('تم حذف السؤال');
+                                                deleteItem('questions', q.id);
+                                            }}
+                                            className="text-lg p-2 rounded-full text-red-600 hover:text-red-800 transition-colors"
+                                            title="حذف العنصر"
+                                        >
+                                            🗑️
+                                        </button>
+                                    </div>
+                                </div>
+                            </ItemCard>
+                        ))}
+                    </div>
+                </>
+            )}
+        </div>
+    );
+};
+
+// 3. متتبع الأعراض
+const SymptomTracker = ({ symptoms, addSymptomEntry, deleteItem }) => {
+    const initialSymptomState = {
+        fatigue: 3,
+        pain: 1,
+        nausea: 1,
+        mood: 3,
+        notes: '',
+    };
+    const [symptomLog, setSymptomLog] = useState(initialSymptomState);
+
+    const handleChange = (key, value) => {
+        setSymptomLog(prev => ({ ...prev, [key]: value }));
+    };
+
+    const handleSubmit = (e) => {
+        e.preventDefault();
+        speak('تم حفظ سجل الأعراض بنجاح');
+        addSymptomEntry(symptomLog);
+        setSymptomLog(initialSymptomState);
+    };
+    
+    // تنسيق الأعراض للعرض والنطق
+    const formatSymptoms = (symptom) => {
+        return [
+            `الإرهاق: ${symptom.fatigue}`,
+            `الألم: ${symptom.pain}`,
+            `الغثيان: ${symptom.nausea}`,
+            `المزاج: ${symptom.mood}`,
+        ].join('، ');
+    };
+
+    return (
+        <div className="space-y-6">
+            <form onSubmit={handleSubmit} className="p-4 bg-green-50 rounded-xl shadow-inner space-y-4">
+                <h3 className="text-xl font-bold text-green-700 flex items-center">
+                    تسجيل الأعراض اليومية
+                    <SpeakButton text="تسجيل الأعراض اليومية. قيم حالتك من 1 إلى 5" />
+                </h3>
+                
+                <SymptomRating 
+                    label="الإرهاق/الطاقة" 
+                    emoji="😩"
+                    value={symptomLog.fatigue}
+                    onChange={(v) => handleChange('fatigue', v)}
+                />
+                <SymptomRating 
+                    label="مستوى الألم" 
+                    emoji="💔"
+                    value={symptomLog.pain}
+                    onChange={(v) => handleChange('pain', v)}
+                />
+                <SymptomRating 
+                    label="الغثيان/الشهية" 
+                    emoji="🤢"
+                    value={symptomLog.nausea}
+                    onChange={(v) => handleChange('nausea', v)}
+                />
+                <SymptomRating 
+                    label="المزاج/الرفاهية" 
+                    emoji="😊"
+                    value={symptomLog.mood}
+                    onChange={(v) => handleChange('mood', v)}
+                />
+
+                <AccessibleTextarea
+                    value={symptomLog.notes}
+                    onChange={(e) => handleChange('notes', e.target.value)}
+                    placeholder="ملاحظات اختيارية حول ما أكلته، مدة نومك، أو تفاصيل محددة..."
+                />
+                <AccessibleButton type="submit" icon="➕" className="bg-green-600 hover:bg-green-700 focus:ring-green-500">
+                    تسجيل الإدخال الآن
+                </AccessibleButton>
+            </form>
+
+            <h3 className="text-2xl font-extrabold text-gray-800 border-b pb-2 mt-6">سجل الأعراض الحديث ({symptoms.length})</h3>
+            <div className="mt-4">
+                {symptoms.length === 0 ? (
+                    <p className="text-gray-500 p-4 bg-white rounded-xl">لم يتم تسجيل أي إدخالات بعد.</p>
+                ) : (
+                    symptoms.map(s => (
+                        <ItemCard key={s.id} className="border-r-8 border-green-500">
+                            <div className="flex items-start justify-between">
+                                <div className="flex-1 min-w-0 pl-4">
+                                    <div className="flex items-center mb-2">
+                                        <p className="text-sm text-indigo-600 font-semibold uppercase">
+                                            {s.createdAt ? new Date(s.createdAt.toDate()).toLocaleString('ar-SA') : 'جاري التحميل...'}
+                                        </p>
+                                        <SpeakButton 
+                                            text={`سجل بتاريخ ${s.createdAt ? new Date(s.createdAt.toDate()).toLocaleDateString('ar-SA') : ''}. ${formatSymptoms(s)} من 5. ${s.notes ? 'الملاحظات: ' + s.notes : ''}`}
+                                            label="قراءة السجل"
+                                        />
+                                    </div>
+                                    <p className="text-lg font-bold text-gray-800 mt-1">
+                                        {formatSymptoms(s).split('، ').join(' | ')}
+                                    </p>
+                                    {s.notes && <p className="text-gray-600 text-base italic mt-1 break-words">ملاحظات: {s.notes}</p>}
+                                </div>
+                                <button
+                                    onClick={() => {
+                                        speak('تم حذف سجل الأعراض');
+                                        deleteItem('symptoms', s.id);
+                                    }}
+                                    className="text-lg p-2 rounded-full text-red-600 hover:text-red-800 transition-colors flex-shrink-0"
+                                    title="حذف الإدخال"
+                                >
+                                    🗑️
+                                </button>
+                            </div>
+                        </ItemCard>
+                    ))
+                )}
+            </div>
+        </div>
+    );
+};
+
+// --- المكون الرئيسي للتطبيق ---
+const App = () => {
+    const [db, setDb] = useState(null);
+    const [auth, setAuth] = useState(null);
+    const [userId, setUserId] = useState(null);
+    const [authStatus, setAuthStatus] = useState('جاري التهيئة...');
+
+    // حالة علامات التبويب
+    const [activeTab, setActiveTab] = useState('tasks');
+    const tabClasses = (tab) => 
+        `flex-1 py-3 text-lg font-bold rounded-t-xl transition-colors ${
+            activeTab === tab
+            ? 'bg-white text-indigo-700 border-b-4 border-indigo-600 shadow-inner'
+            : 'bg-indigo-100 text-indigo-500 hover:bg-indigo-200'
+        }`;
+
+    // --- حالات البيانات ---
+    const [tasks, setTasks] = useState([]);
+    const [questions, setQuestions] = useState([]);
+    const [symptoms, setSymptoms] = useState([]); 
+    const [loadingData, setLoadingData] = useState(false);
+    const [error, setError] = useState(null);
+
+    // --- تهيئة Firebase والمصادقة ---
+    useEffect(() => {
+        if (!firebaseConfig) {
+            setAuthStatus('خطأ: إعدادات Firebase غير متوفرة.');
+            setError('Missing Firebase configuration.');
+            return;
+        }
+
+        try {
+            const app = initializeApp(firebaseConfig);
+            const firestore = getFirestore(app);
+            const authInstance = getAuth(app);
+            
+            setDb(firestore);
+            setAuth(authInstance);
+
+            const unsubscribe = onAuthStateChanged(authInstance, async (user) => {
+                if (user) {
+                    setUserId(user.uid);
+                    setAuthStatus(`جاهز (معرف المستخدم: ${user.uid})`);
+                } else if (initialAuthToken) {
+                    setAuthStatus('جاري تسجيل الدخول بالرمز المميز المخصص...');
+                    await signInWithCustomToken(authInstance, initialAuthToken);
+                } else {
+                    setAuthStatus('جاري تسجيل الدخول بشكل مجهول...');
+                    await signInAnonymously(authInstance);
+                }
+            });
+
+            return () => unsubscribe();
+        } catch (e) {
+            console.error('Firebase Initialization Error:', e);
+            setError(`Initialization failed: ${e.message}`);
+            setAuthStatus('خطأ في التهيئة');
+        }
+    }, [firebaseConfig, initialAuthToken]);
+
+    // --- جلب البيانات (onSnapshot) ---
+    useEffect(() => {
+        if (!db || !userId) {
+            setLoadingData(true);
+            return;
+        }
+
+        setError(null);
+        setLoadingData(false);
+
+        // 1. مستمع المهام
+        const qTasks = query(collection(db, getCollectionPath(userId, 'todos')), orderBy('createdAt', 'desc'));
+        const unsubscribeTasks = onSnapshot(qTasks, (snapshot) => {
+            const tasksData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            setTasks(tasksData);
+        }, (err) => {
+            console.error('Firestore Tasks Error:', err);
+            setError(`Failed to load tasks: ${err.message}`);
+        });
+
+        // 2. مستمع الأسئلة
+        const qQuestions = query(collection(db, getCollectionPath(userId, 'questions')), orderBy('createdAt', 'desc'));
+        const unsubscribeQuestions = onSnapshot(qQuestions, (snapshot) => {
+            const questionsData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            setQuestions(questionsData);
+        }, (err) => {
+            console.error('Firestore Questions Error:', err);
+            setError(`Failed to load questions: ${err.message}`);
+        });
+
+        // 3. مستمع الأعراض
+        const qSymptoms = query(collection(db, getCollectionPath(userId, 'symptoms')), orderBy('createdAt', 'desc'));
+        const unsubscribeSymptoms = onSnapshot(qSymptoms, (snapshot) => {
+            const symptomsData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            setSymptoms(symptomsData);
+        }, (err) => {
+            console.error('Firestore Symptoms Error:', err);
+            setError(`Failed to load symptoms: ${err.message}`);
+        });
+
+        return () => {
+            unsubscribeTasks();
+            unsubscribeQuestions();
+            unsubscribeSymptoms(); 
+        };
+
+    }, [db, userId]);
+
+    // --- عمليات Firestore ---
+    const handleFirestoreOperation = useCallback(async (action, retries = 3, delay = 1000) => {
+        for (let i = 0; i < retries; i++) {
+            try {
+                await action();
+                return;
+            } catch (e) {
+                console.warn(`Attempt ${i + 1} failed: ${e.message}`);
+                if (i < retries - 1) {
+                    await new Promise(resolve => setTimeout(resolve, delay * (2 ** i)));
+                } else {
+                    throw e;
+                }
+            }
+        }
+    }, []);
+    
+    const addTask = useCallback(async (title, type, description, date) => {
+        if (!db || !userId) return;
+        const newTask = {
+            title,
+            type,
+            description,
+            date: date || null,
+            completed: false,
+            createdAt: serverTimestamp(),
+        };
+
+        try {
+            await handleFirestoreOperation(() => 
+                addDoc(collection(db, getCollectionPath(userId, 'todos')), newTask)
+            );
+        } catch (e) {
+            setError(`Error adding task: ${e.message}`);
+        }
+    }, [db, userId, handleFirestoreOperation]);
+
+    const toggleTaskCompletion = useCallback(async (taskId, completed) => {
+        if (!db || !userId) return;
+        try {
+            const taskRef = doc(db, getCollectionPath(userId, 'todos'), taskId);
+            await handleFirestoreOperation(() => 
+                setDoc(taskRef, { completed: !completed }, { merge: true }) 
+            );
+        } catch (e) {
+            setError(`Error updating task: ${e.message}`);
+        }
+    }, [db, userId, handleFirestoreOperation]);
+
+    const deleteItem = useCallback(async (collectionName, itemId) => {
+        if (!db || !userId) return;
+        try {
+            const itemRef = doc(db, getCollectionPath(userId, collectionName), itemId);
+            await handleFirestoreOperation(() => 
+                deleteDoc(itemRef)
+            );
+        } catch (e) {
+            setError(`Error deleting item: ${e.message}`);
+        }
+    }, [db, userId, handleFirestoreOperation]);
+
+    const addQuestion = useCallback(async (text) => {
+        if (!db || !userId) return;
+        const newQuestion = {
+            text,
+            answered: false,
+            createdAt: serverTimestamp(),
+        };
+        try {
+            await handleFirestoreOperation(() => 
+                addDoc(collection(db, getCollectionPath(userId, 'questions')), newQuestion)
+            );
+        } catch (e) {
+            setError(`Error adding question: ${e.message}`);
+        }
+    }, [db, userId, handleFirestoreOperation]);
+
+    const toggleQuestionAnswered = useCallback(async (questionId, answered) => {
+        if (!db || !userId) return;
+        try {
+            const questionRef = doc(db, getCollectionPath(userId, 'questions'), questionId);
+            await handleFirestoreOperation(() => 
+                setDoc(questionRef, { answered: !answered }, { merge: true })
+            );
+        } catch (e) {
+            setError(`Error updating question: ${e.message}`);
+        }
+    }, [db, userId, handleFirestoreOperation]);
+
+    const addSymptomEntry = useCallback(async (entry) => {
+        if (!db || !userId) return;
+        const newEntry = {
+            ...entry,
+            createdAt: serverTimestamp(),
+        };
+        try {
+            await handleFirestoreOperation(() => 
+                addDoc(collection(db, getCollectionPath(userId, 'symptoms')), newEntry)
+            );
+        } catch (e) {
+            setError(`Error adding symptom entry: ${e.message}`);
+        }
+    }, [db, userId, handleFirestoreOperation]);
+
+    // --- العرض الرئيسي ---
+    return (
+        <div className="min-h-screen bg-gray-100 p-4 sm:p-6 font-sans" dir="rtl">
+            <header className="mb-6 bg-white p-4 rounded-xl shadow-lg border-t-8 border-indigo-600 text-right">
+                <div className="flex justify-between items-center">
+                    <h1 className="text-3xl font-extrabold text-indigo-800">رفيق الرعاية</h1>
+                    <SpeakButton text="تطبيق رفيق الرعاية. أدوات بسيطة لإدارة خطة رعايتك" label="قراءة العنوان" />
+                </div>
+                <p className="text-gray-600 text-lg mt-1">أدوات بسيطة لإدارة خطة رعايتك.</p>
+                <p className="text-sm text-gray-400 mt-2 break-all">
+                    معرف المستخدم: {userId || 'جاري المصادقة...'}
+                </p>
+            </header>
+
+            {error && (
+                <div className="bg-red-100 border-r-4 border-red-500 text-red-700 p-4 mb-4 rounded-lg text-lg text-right" role="alert">
+                    <p className="font-bold">خطأ في البيانات</p>
+                    <p>فشل تحميل البيانات. يرجى مراجعة سجلات وحدة التحكم (Console) لمزيد من التفاصيل.</p>
+                </div>
+            )}
+
+            {loadingData || !userId ? (
+                <div className="text-center p-12 bg-white rounded-xl shadow-lg">
+                    <div className="animate-spin inline-block w-8 h-8 border-4 border-indigo-500 border-t-transparent rounded-full mb-3"></div>
+                    <p className="text-xl text-indigo-600">{authStatus}</p>
+                    <p className="text-sm text-gray-500">جاري الاتصال بالتخزين الآمن للبيانات...</p>
+                </div>
+            ) : (
+                <>
+                    {/* شريط علامات التبويب */}
+                    <div className="flex w-full mb-6 bg-indigo-50 rounded-xl shadow-inner p-1">
+                        <button 
+                            className={tabClasses('tasks')} 
+                            onClick={() => {
+                                speak('قائمة المهام');
+                                setActiveTab('tasks');
+                            }}
+                        >
+                            📋 المهام
+                        </button>
+                        <button 
+                            className={tabClasses('symptoms')} 
+                            onClick={() => {
+                                speak('متتبع الأعراض');
+                                setActiveTab('symptoms');
+                            }}
+                        >
+                            🤒 الأعراض
+                        </button>
+                        <button 
+                            className={tabClasses('questions')} 
+                            onClick={() => {
+                                speak('سجل الأسئلة');
+                                setActiveTab('questions');
+                            }}
+                        >
+                            ❓ الأسئلة
+                        </button>
+                    </div>
+
+                    {/* محتوى علامات التبويب */}
+                    <div className="bg-white p-4 sm:p-6 rounded-xl shadow-2xl min-h-[400px]">
+                        {activeTab === 'tasks' && (
+                            <TaskManager 
+                                tasks={tasks} 
+                                addTask={addTask} 
+                                toggleTaskCompletion={toggleTaskCompletion} 
+                                deleteItem={deleteItem} 
+                            />
+                        )}
+                        {activeTab === 'symptoms' && (
+                            <SymptomTracker 
+                                symptoms={symptoms} 
+                                addSymptomEntry={addSymptomEntry} 
+                                deleteItem={deleteItem} 
+                            />
+                        )}
+                        {activeTab === 'questions' && (
+                            <QuestionsLog 
+                                questions={questions} 
+                                addQuestion={addQuestion} 
+                                toggleQuestionAnswered={toggleQuestionAnswered} 
+                                deleteItem={deleteItem} 
+                            />
+                        )}
+                    </div>
+                </>
+            )}
+        </div>
+    );
+};
+
+export default App;
+
